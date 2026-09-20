@@ -13,11 +13,36 @@
 /* Zen lets the space name grow (flex: 1) to fill the indicator, which would
        shove the timer to the far end of the row. Pin the name to its content width
        so the timer sits right beside it; the actions buttons still anchor to the
-       right via their own `margin-left: auto`. */
-:root:not([zen-renaming-tab="true"])
+       right via their own `margin-left: auto`. Only in the default "beside"
+       placement — see the "end" placement below. */
+:root:not([zen-renaming-tab="true"]):not(
+    [zen-focus-space-timer-placement="end"]
+  )
   .zen-current-workspace-indicator:has(> .zen-focus-space-timer)
   .zen-current-workspace-indicator-name {
   flex: 0 1 auto !important;
+}
+
+/* "End" placement (the timer-placement pref): leave the space name exactly as
+       Zen or the user's theme lays it out (left-aligned by default, centred by
+       some themes). The timer leaves the flex flow entirely — as a flex item it
+       would still take width from the row and skew a centred name — and is
+       pinned to the right, just ahead of the (hover-revealed) toggle and "...".
+       Their width isn't fixed, so the script measures it into
+       --zen-fs-timer-right on the indicator (see positionEndTimer). */
+:root[zen-focus-space-timer-placement="end"]
+  .zen-current-workspace-indicator:has(> .zen-focus-space-timer) {
+  position: relative;
+}
+
+:root[zen-focus-space-timer-placement="end"]
+  .zen-current-workspace-indicator
+  .zen-focus-space-timer {
+  position: absolute;
+  top: 50%;
+  translate: 0 -50%;
+  right: calc(var(--zen-fs-timer-right, 0px) + var(--indicator-gap, 4px));
+  margin: 0 !important;
 }
 
 /* Both the toggle and the "..." actions carry `.zen-workspaces-actions`
