@@ -23,6 +23,7 @@ const PREF_DAY_START = "extensions.focus-space.day-start-hour";
 const PREF_VIEW = "extensions.focus-space.view-period";
 const PREF_WEEK_START = "extensions.focus-space.week-start";
 const PREF_SHORTCUT = "extensions.focus-space.pause-shortcut";
+const PREF_PAUSE_ON_BLUR = "extensions.focus-space.pause-on-blur";
 const FLUSH_MS = 10000;
 const RETENTION_DAYS = 90;
 // The day boundary: time logged before this local hour counts toward the
@@ -50,6 +51,11 @@ const FALLBACK_PALETTE = [
 let timerInterval = null;
 let totalSeconds = 0;
 let isPaused = false;
+// True while the pause was made by us because the window went inactive (see
+// PREF_PAUSE_ON_BLUR), so it can be undone when the window comes back — a
+// pause the user made by hand is left alone.
+let autoPaused = false;
+let pauseOnBlur = true;
 let activeTimerEl = null;
 let activeToggleBtn = null;
 
@@ -335,14 +341,18 @@ function updateButtonVisual() {
     isPaused ? ICON_PAUSED : ICON_RUNNING,
     "important",
   );
-  activeToggleBtn.setAttribute(
-    "tooltiptext",
-    isPaused ? "Resume timer" : "Pause timer",
-  );
+  let tooltip = "Pause timer";
+  if (isPaused) {
+    tooltip = autoPaused ? "Paused (window inactive) — resume" : "Resume timer";
+  }
+  activeToggleBtn.setAttribute("tooltiptext", tooltip);
 }
 
-function togglePause() {
-  isPaused = !isPaused;
+function setPaused(paused) {
+  if (paused === isPaused) {
+    return;
+  }
+  isPaused = paused;
   if (isPaused) {
     // Pausing stops the shared tick, so it freezes the daily total too; flush
     // what we have so a long break isn't sitting only in volatile memory.
@@ -352,6 +362,88 @@ function togglePause() {
     startInterval();
   }
   updateButtonVisual();
+}
+
+// The user's toggle (button or shortcut). A deliberate pause or resume takes
+// over from any automatic one: pausing by hand while auto-paused means "stay
+// paused when the window comes back", resuming by hand just resumes.
+function togglePause() {
+  autoPaused = false;
+  setPaused(!isPaused);
+}
+
+// --- auto-pause while the window is inactive ---------------------------------
+// Time in another app (or another Zen window) isn't focus time in this space,
+// so a running stopwatch pauses when the window deactivates and only resumes
+// when it activates again if that pause was ours. "activate"/"deactivate" are
+// the chrome-window events for top-level focus, unlike window "blur", which
+// also fires for focus moving into the content area.
+//
+// Erring on the side of counting: a "deactivate" event pauses outright (it is
+// the definite signal), but the focus *query* used on a space switch treats an
+// unknown state — startup, before the OS has focused anything — as active. And
+// because activation events can go missing on some desktops (Wayland
+// compositors in particular), any interaction with the window — a key, click,
+// or scroll — also releases an automatic pause: a user typing here is here.
+function windowIsActive() {
+  try {
+    const active = Services.focus.activeWindow;
+    return !active || active === window;
+  } catch {
+    return true;
+  }
+}
+
+const INTERACTION_EVENTS = ["keydown", "mousedown", "wheel", "focus"];
+
+function autoPause() {
+  if (pauseOnBlur && !isPaused) {
+    autoPaused = true;
+    setPaused(true);
+  }
+}
+
+function autoPauseIfInactive() {
+  if (!windowIsActive()) {
+    autoPause();
+  }
+}
+
+function onWindowDeactivate() {
+  autoPause();
+}
+
+function onWindowActivate() {
+  if (autoPaused) {
+    autoPaused = false;
+    setPaused(false);
+  }
+}
+
+// Cheap: a no-op unless we currently hold an automatic pause.
+function onWindowInteraction() {
+  if (autoPaused) {
+    onWindowActivate();
+  }
+}
+
+function readPauseOnBlurPref() {
+  try {
+    return Services.prefs.getBoolPref(PREF_PAUSE_ON_BLUR, true);
+  } catch {
+    return true;
+  }
+}
+
+function onPauseOnBlurChanged() {
+  pauseOnBlur = readPauseOnBlurPref();
+  if (pauseOnBlur) {
+    autoPauseIfInactive();
+  } else if (autoPaused) {
+    // Turning it off while we hold an automatic pause releases it.
+    autoPaused = false;
+    setPaused(false);
+  }
 }
 
 function ensureTimerEl(indicator) {
@@ -902,6 +994,7 @@ const PREF_OBSERVERS = [
   [PREF_VIEW, onViewChanged],
   [PREF_WEEK_START, onWeekStartChanged],
   [PREF_SHORTCUT, buildShortcutKey],
+  [PREF_PAUSE_ON_BLUR, onPauseOnBlurChanged],
 ];
 
 // --- activation + startup ----------------------------------------------------
@@ -934,12 +1027,16 @@ function activate(workspace) {
   stopInterval();
   totalSeconds = 0;
   isPaused = false;
+  autoPaused = false;
   activeTimerEl = timerEl;
   activeToggleBtn = indicator ? ensureButton(indicator) : null;
 
   renderTime();
   updateButtonVisual();
   startInterval();
+  // Zen syncs space switches across windows, so this also runs in windows that
+  // aren't in front: those shouldn't start counting until they are.
+  autoPauseIfInactive();
 
   renderBar();
 }
@@ -956,6 +1053,7 @@ function startupFinish(callback) {
 // is present for both the listener registration and the initial activate below.
 startupFinish(() => {
   showBar = readShowPref();
+  pauseOnBlur = readPauseOnBlurPref();
   dayStartHour = readDayStartHour();
   viewPeriod = readViewPref();
   updateWeekStart();
@@ -989,12 +1087,23 @@ startupFinish(() => {
   }
   flushTimer = setInterval(flush, FLUSH_MS);
 
+  window.addEventListener("activate", onWindowActivate);
+  window.addEventListener("deactivate", onWindowDeactivate);
+  for (const type of INTERACTION_EVENTS) {
+    window.addEventListener(type, onWindowInteraction, true);
+  }
+
   window.addEventListener(
     "unload",
     () => {
       try {
         flush();
       } catch {}
+      window.removeEventListener("activate", onWindowActivate);
+      window.removeEventListener("deactivate", onWindowDeactivate);
+      for (const type of INTERACTION_EVENTS) {
+        window.removeEventListener(type, onWindowInteraction, true);
+      }
       try {
         for (const [pref, handler] of PREF_OBSERVERS) {
           Services.prefs.removeObserver(pref, handler);
